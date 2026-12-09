@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { fromFileUrl } from "@std/path";
-import type { Json, RunInput } from "@shared/core";
+import { getPath, type Json, type RunInput } from "@shared/core";
 import {
     estimateEndpoint,
     loadFixture,
@@ -125,6 +125,9 @@ const RATE: Record<string, number> = {
     "scrappa#youtube/transcript": 1,
     "scrappa#youtube/video": 1,
 };
+
+/** The endpoints whose card counts pages instead of calls. */
+const PAGE_ENDPOINTS = ["scrappa#maps/reviews", "scrappa#web-scraper/crawl"];
 
 /** Replay a recorded happy body for `id` with the given meter header. */
 const SIMPLE = "scrappa#maps/simple-search";
@@ -336,19 +339,26 @@ Deno.test("scrappa#maps/reviews billing: one credit per page the vendor fetched"
     );
 });
 
-Deno.test("scrappa billing: one interned settle for every flat endpoint", async () => {
+Deno.test("scrappa billing: one consolidate for every endpoint, one evidence for every flat one", async () => {
     const bundle = await testBundle();
-    const keys = new Set<string>();
+    const consolidates = new Set<string>();
+    const evidences = new Set<string>();
+    let count = 0;
     for (const [id, doc] of Object.entries(bundle.endpoints)) {
         if (!id.startsWith("scrappa#")) continue;
-        if (id === "scrappa#maps/reviews") continue;
-        if (id === "scrappa#web-scraper/crawl") continue;
         const usage = (doc as unknown as {
             usage: { consolidate: unknown; evidence: unknown };
         }).usage;
-        keys.add(JSON.stringify([usage.consolidate, usage.evidence]));
+        count++;
+        // the vendor's meter is claimed the same way on all of them
+        consolidates.add(JSON.stringify(usage.consolidate));
+        // the two per-page reads count pages, not calls
+        if (PAGE_ENDPOINTS.includes(id)) continue;
+        evidences.add(JSON.stringify(usage.evidence));
     }
-    assertEquals(keys.size, 1);
+    assertEquals(count, Object.keys(RATE).length);
+    assertEquals(consolidates.size, 1);
+    assertEquals(evidences.size, 1);
 });
 
 // ---------------------------------------------------------------------------
@@ -402,6 +412,182 @@ Deno.test("scrappa input: unknown keys, missing required keys and bad values are
     });
     await rejects("scrappa#flights/one-way", {
         queryParams: { origin: "BERLIN", destination: "LHR" },
+    });
+});
+
+/**
+ * Every cursor a recorded response hands out: [endpoint folder, id, the
+ * input field it goes back into, where it sits in the recorded body].
+ */
+const CURSORS: [string, string, string, string][] = [
+    [
+        "bluesky/bluesky-search-posts",
+        "bluesky/search-posts",
+        "cursor",
+        "$.cursor",
+    ],
+    ["bluesky/bluesky-user-posts", "bluesky/user-posts", "cursor", "$.cursor"],
+    [
+        "facebook-ad-library/facebook-ad-library-search",
+        "facebook-ad-library/search",
+        "cursor",
+        "$.pagination.next_cursor",
+    ],
+    [
+        "google/google-hotels-search",
+        "google-hotels/search",
+        "next_page_token",
+        "$.pagination.next_page_token",
+    ],
+    [
+        "instagram/instagram-post-comments",
+        "instagram/post/comments",
+        "max_id",
+        "$.next_max_id",
+    ],
+    [
+        "instagram/instagram-user-posts",
+        "instagram/user/posts",
+        "max_id",
+        "$.next_max_id",
+    ],
+    [
+        "instagram/instagram-user-reels",
+        "instagram/user/reels",
+        "max_id",
+        "$.next_max_id",
+    ],
+    [
+        "jobs/indeed-jobs",
+        "indeed/jobs",
+        "cursor",
+        "$.data.pagination.next_cursor",
+    ],
+    [
+        "pinterest/pinterest-search",
+        "pinterest/search",
+        "bookmark",
+        "$.nextBookmark",
+    ],
+    [
+        "reddit/reddit-post-comments",
+        "reddit/post/comments",
+        "cursor",
+        "$.data.more.cursor",
+    ],
+    [
+        "reddit/reddit-search-posts",
+        "reddit/search/posts",
+        "after",
+        "$.data.pagination.next_after",
+    ],
+    [
+        "reddit/reddit-search-subreddits",
+        "reddit/search/subreddits",
+        "after",
+        "$.data.pagination.next_after",
+    ],
+    [
+        "reddit/reddit-subreddit-posts",
+        "reddit/subreddit/posts",
+        "after",
+        "$.data.pagination.next_after",
+    ],
+    [
+        "reddit/reddit-user-posts",
+        "reddit/user/posts",
+        "after",
+        "$.data.pagination.next_after",
+    ],
+    [
+        "telegram/telegram-channel-posts",
+        "telegram/channels/{username}/posts",
+        "before",
+        "$.data.next_before",
+    ],
+    [
+        "tiktok/tiktok-challenge-posts",
+        "tiktok/challenges/posts",
+        "cursor",
+        "$.data.cursor",
+    ],
+    [
+        "tiktok/tiktok-comments-list",
+        "tiktok/comments/list",
+        "cursor",
+        "$.data.cursor",
+    ],
+    [
+        "tiktok/tiktok-feed-search",
+        "tiktok/feed/search",
+        "cursor",
+        "$.data.cursor",
+    ],
+    [
+        "tiktok/tiktok-user-posts",
+        "tiktok/user/posts",
+        "cursor",
+        "$.data.cursor",
+    ],
+    [
+        "tiktok/tiktok-user-search",
+        "tiktok/user/search",
+        "cursor",
+        "$.data.cursor",
+    ],
+    [
+        "x-twitter/x-twitter-user-tweets",
+        "x-twitter/user/tweets",
+        "cursor",
+        "$.cursor",
+    ],
+    [
+        "youtube/youtube-search",
+        "youtube/search",
+        "continuation",
+        "$.pagination.continuationToken",
+    ],
+];
+
+Deno.test("scrappa input: a cursor the recorded response returned passes the input gate unchanged", async () => {
+    for (const [folder, path, field, at] of CURSORS) {
+        const id = `scrappa#${path}`;
+        const fixture = await loadFixture(
+            `${ENDPOINTS}${folder}/fixtures/happy.json`,
+        );
+        const cursor = getPath(fixture.calls[0].res.body, at);
+        assert(
+            cursor !== undefined && cursor !== null,
+            `${id}: the happy fixture carries a cursor at ${at}`,
+        );
+        const base = inputFor(id);
+        const estimate = await estimateEndpoint(await testSealedUnit(id), {
+            ...base,
+            queryParams: {
+                ...((base.queryParams ?? {}) as Record<string, Json>),
+                [field]: cursor,
+            },
+        });
+        assert(Object.keys(estimate.credits).length > 0, id);
+    }
+});
+
+Deno.test("scrappa#x-twitter/tweet/conversation input: the vendor's own 200-character cursor bound refuses the cursor it returns", async () => {
+    // Verified live 2026-12-09: the response cursor is 394-410 characters
+    // and the vendor answers a free 422 ("must not be greater than 200
+    // characters") when it comes back. The mirror keeps the vendor's bound;
+    // the endpoint notes say the next page cannot be requested.
+    const id = "scrappa#x-twitter/tweet/conversation";
+    const fixture = await loadFixture(
+        `${ENDPOINTS}x-twitter/x-twitter-tweet-conversation/fixtures/happy.json`,
+    );
+    const cursor = getPath(fixture.calls[0].res.body, "$.cursor");
+    assert(typeof cursor === "string" && cursor.length > 200);
+    await rejects(id, {
+        queryParams: {
+            ...(inputFor(id).queryParams as Record<string, Json>),
+            cursor,
+        },
     });
 });
 
